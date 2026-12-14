@@ -127,15 +127,16 @@ def run():
     if TEST_MODE:
         mid, upper, lower, vol_ratio = get_30m_boll_and_vol()
         spread = kc["pct"] - bk["pct"]
+        env_tag = "GitHub云端" if os.environ.get("GITHUB_ACTIONS") == "true" else "本地终端"
         msg = (
-            f"**连接测试成功！当前行情快照：**\n\n"
+            f"**{env_tag}连接测试成功（{t.strftime('%H:%M:%S')}）！当前行情快照：**\n\n"
             f"- **均线状态**：{state}（昨收 `{last_close:.3f}` | MA20 `{ma20:.3f}` | MA60 `{ma60:.3f}`）\n"
             f"- **科创50 (`588000`)**：`{kc['price']:.3f}` (`{kc['pct']:+.2f}%`)\n"
             f"- **银行ETF (`512800`)**：`{bk['price']:.3f}` (`{bk['pct']:+.2f}%`)\n"
             f"- **实时剪刀差**：`{spread:+.2f}%`\n"
             f"- **30m BOLL**：中轨 `{mid:.3f}` | 上轨 `{upper:.3f}` | 量能比 `{vol_ratio:.1f}x`"
         )
-        push_wechat("【V0.4 哨兵测试】配置成功", msg)
+        push_wechat(f"【V0.4 {env_tag}核验】连通成功 {t.strftime('%H:%M:%S')}", msg)
         return
 
     # 节假日静默跳过（9:35后若行情日期不是今天，说明休市）
