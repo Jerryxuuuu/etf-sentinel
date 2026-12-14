@@ -1,0 +1,24 @@
+name: V0.4 ETF Monitor
+
+on:
+  schedule:
+    # UTC 01:18 = 北京时间 09:18（周一至周五早盘，连跑至11:32）
+    - cron: '18 1 * * 1-5'
+    # UTC 04:55 = 北京时间 12:55（周一至周五午盘，连跑至15:02）
+    - cron: '55 4 * * 1-5'
+  # 允许手动一键点击测试
+  workflow_dispatch:
+
+jobs:
+  run-monitor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - name: Run V0.4 Sentinel
+        env:
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+        run: python monitor.py

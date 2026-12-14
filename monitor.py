@@ -1,0 +1,260 @@
+import os
+import time
+import math
+import requests
+from datetime import datetime, timezone, timedelta
+
+# ================= 基础配置 =================
+TOKEN = os.environ.get("PUSHPLUS_TOKEN", "")
+TEST_MODE = (
+    os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    or os.environ.get("TEST_MODE") == "1"
+)
+TZ_CN = timezone(timedelta(hours=8))
+
+KC_CODE = "sh588000"    # 科创50ETF
+BANK_CODE = "sh512800"  # 银行ETF
+
+# 冷却锁记录（防止同一信号30分钟内刷屏）
+cooldown = {}
+
+
+def now_cn():
+    return datetime.now(TZ_CN)
+
+
+def push_wechat(title, content):
+    if not TOKEN:
+        print(f"[未配置Token] {title}\n{content}")
+        return
+    url = "http://www.pushplus.plus/send"
+    payload = {
+        "token": TOKEN,
+        "title": title,
+        "content": content,
+        "template": "markdown"
+    }
+    try:
+        r = requests.post(url, json=payload, timeout=10)
+        print(f"[{now_cn().strftime('%H:%M:%S')}] 推送结果: {title} -> {r.json().get('msg')}")
+    except Exception as e:
+        print(f"推送失败: {e}")
+
+
+def can_alert(key, minutes=30):
+    now_ts = time.time()
+    if now_ts - cooldown.get(key, 0) >= minutes * 60:
+        cooldown[key] = now_ts
+        return True
+    return False
+
+
+def get_realtime_quotes():
+    """拉取腾讯实时行情（海外IP友好）"""
+    url = f"https://qt.gtimg.cn/q={KC_CODE},{BANK_CODE}"
+    r = requests.get(url, timeout=8)
+    lines = r.text.strip().split("\n")
+    res = {}
+    for line in lines:
+        if "=" not in line:
+            continue
+        code = line.split("=")[0].replace("v_", "")
+        parts = line.split('"')[1].split("~")
+        if len(parts) < 35:
+            continue
+        res[code] = {
+            "name": parts[1],
+            "price": float(parts[3]),
+            "prev_close": float(parts[4]),
+            "bid1": float(parts[9]) if parts[9] else 0.0,
+            "ask1": float(parts[19]) if parts[19] else 0.0,
+            "time_str": parts[30],  # YYYYMMDDHHMMSS
+            "pct": float(parts[32])
+        }
+    return res
+
+
+def get_ma_status():
+    """获取 588000 日线 MA20 / MA60 判断今日权限"""
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={KC_CODE},day,,,65,qfq"
+    r = requests.get(url, timeout=10).json()
+    kdata = r["data"][KC_CODE].get("qfqday") or r["data"][KC_CODE].get("day")
+    today_str = now_cn().strftime("%Y-%m-%d")
+    # 剔除当天未收盘的K线，取截至昨日的真实收盘价
+    hist = [float(x[2]) for x in kdata if x[0] < today_str]
+    last_close = hist[-1]
+    ma20 = sum(hist[-20:]) / 20
+    ma60 = sum(hist[-60:]) / 60 if len(hist) >= 60 else ma20
+
+    if last_close > ma20:
+        state = "多头/震荡(>MA20)"
+        neg_thresh = -2.5
+    elif last_close > ma60:
+        state = "转弱警示(MA60~MA20)"
+        neg_thresh = -3.5
+    else:
+        state = "破位熔断(<=MA60)"
+        neg_thresh = -99.0  # 熔断禁止买入
+    return last_close, ma20, ma60, state, neg_thresh
+
+
+def get_30m_boll_and_vol():
+    """获取 588000 30分钟 BOLL(20, 2) 与量能比"""
+    url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={KC_CODE},m30,,30"
+    r = requests.get(url, timeout=8).json()
+    bars = r["data"][KC_CODE]["m30"]
+    closes = [float(b[2]) for b in bars[-20:]]
+    vols = [float(b[5]) for b in bars[-6:]]
+
+    mid = sum(closes) / len(closes)
+    std = math.sqrt(sum((x - mid) ** 2 for x in closes) / len(closes))
+    upper = mid + 2 * std
+    lower = mid - 2 * std
+
+    cur_vol = vols[-1]
+    avg_vol5 = sum(vols[:-1]) / 5 if len(vols) >= 6 else cur_vol
+    vol_ratio = cur_vol / avg_vol5 if avg_vol5 > 0 else 1.0
+    return mid, upper, lower, vol_ratio
+
+
+def run():
+    t = now_cn()
+    last_close, ma20, ma60, state, neg_thresh = get_ma_status()
+    quotes = get_realtime_quotes()
+    kc, bk = quotes[KC_CODE], quotes[BANK_CODE]
+
+    # 测试模式：发一条行情快照立即退出
+    if TEST_MODE:
+        mid, upper, lower, vol_ratio = get_30m_boll_and_vol()
+        spread = kc["pct"] - bk["pct"]
+        msg = (
+            f"**连接测试成功！当前行情快照：**\n\n"
+            f"- **均线状态**：{state}（昨收 `{last_close:.3f}` | MA20 `{ma20:.3f}` | MA60 `{ma60:.3f}`）\n"
+            f"- **科创50 (`588000`)**：`{kc['price']:.3f}` (`{kc['pct']:+.2f}%`)\n"
+            f"- **银行ETF (`512800`)**：`{bk['price']:.3f}` (`{bk['pct']:+.2f}%`)\n"
+            f"- **实时剪刀差**：`{spread:+.2f}%`\n"
+            f"- **30m BOLL**：中轨 `{mid:.3f}` | 上轨 `{upper:.3f}` | 量能比 `{vol_ratio:.1f}x`"
+        )
+        push_wechat("【V0.4 哨兵测试】配置成功", msg)
+        return
+
+    # 节假日静默跳过（9:35后若行情日期不是今天，说明休市）
+    if t.strftime("%H:%M") >= "09:35" and not kc["time_str"].startswith(t.strftime("%Y%m%d")):
+        print("今日A股休市，退出。")
+        return
+
+    sent_morning = False
+    sent_1430 = False
+    sent_1445 = False
+
+    print(f"哨兵启动：{t.strftime('%Y-%m-%d %H:%M:%S')} | 状态：{state}")
+
+    while True:
+        t = now_cn()
+        hm = t.strftime("%H:%M")
+
+        # 结束时段自动退出（上午11:32退，下午15:02退）
+        if ("11:32" <= hm < "12:50") or (hm >= "15:02"):
+            print(f"[{hm}] 本时段监控结束。")
+            break
+
+        # 1. 09:25 早盘权限播报
+        if "09:24" <= hm <= "09:29" and not sent_morning:
+            sent_morning = True
+            tip = (
+                "全功能开启（±2.5%）"
+                if "多头" in state
+                else ("快卖慢买（换科创门槛-3.5%）" if "转弱" in state else "彻底停手，严禁倒T与加仓！")
+            )
+            msg = (
+                f"- **今日状态**：**{state}**\n"
+                f"- **昨收 / MA20 / MA60**：`{last_close:.3f}` / `{ma20:.3f}` / `{ma60:.3f}`\n"
+                f"- **操作权限**：{tip}"
+            )
+            push_wechat(f"【09:25 权限】{state}", msg)
+
+        # 2. 盘中核心扫描（09:31-11:30 & 13:00-14:58）
+        in_trade = ("09:31" <= hm <= "11:30") or ("13:00" <= hm <= "14:58")
+        if in_trade:
+            try:
+                quotes = get_realtime_quotes()
+                kc, bk = quotes[KC_CODE], quotes[BANK_CODE]
+                if not kc["time_str"].startswith(t.strftime("%Y%m%d")):
+                    print("检测到休市，退出。")
+                    break
+
+                spread = kc["pct"] - bk["pct"]
+                mid, upper, lower, vol_ratio = get_30m_boll_and_vol()
+                vol_warn = (
+                    f"\n- ⚠️ **放量急开口预警**：当前30m量能为均量 `{vol_ratio:.1f}x`，建议减半卖出或等10:00收线！"
+                    if vol_ratio >= 1.8
+                    else ""
+                )
+
+                # 熔断态不推送盘中交易信号
+                if "熔断" not in state:
+                    # 信号 A：剪刀差 >= +2.5% -> 账本B（卖科创换银行）
+                    if spread >= 2.5:
+                        key = "spread_pos_ext" if spread >= 3.2 else "spread_pos"
+                        if can_alert(key, 30):
+                            msg = (
+                                f"- **实时剪刀差**：**`{spread:+.2f}%`**（≥ +2.5%）\n"
+                                f"- **科创50**：`{kc['price']:.3f}` (`{kc['pct']:+.2f}%`) | **银行**：`{bk['price']:.3f}` (`{bk['pct']:+.2f}%`)\n"
+                                f"- **30m BOLL**：上轨 `{upper:.3f}` | 中轨 `{mid:.3f}`{vol_warn}\n"
+                                f"- **动作建议**：**走账本B**，卖科创换银行，当日不再接回科创。"
+                            )
+                            push_wechat(f"【账本B 换银行】剪刀差 {spread:+.2f}%", msg)
+
+                    # 信号 B：触及30m布林上轨 且 剪刀差 < +2.5% -> 账本A（同标的倒T）
+                    elif kc["price"] >= upper and hm >= "09:45":
+                        if can_alert("boll_upper", 30):
+                            p1 = kc["price"] * 0.995
+                            msg = (
+                                f"- **触发位置**：科创50 `{kc['price']:.3f}` 触及 30m 上轨 `{upper:.3f}`\n"
+                                f"- **实时剪刀差**：`{spread:+.2f}%`（未达换银行门槛）{vol_warn}\n"
+                                f"- **动作建议（走账本A 一笔卖两笔接）**：\n"
+                                f"  1. 稳心态接回半仓（-0.5%）：**`{p1:.3f}`**\n"
+                                f"  2. 博收益接回半仓（30m中轨）：**`{mid:.3f}`**"
+                            )
+                            push_wechat(f"【账本A 倒T】科创触上轨 {kc['price']:.3f}", msg)
+
+                    # 信号 C：剪刀差 <= 负门槛 -> 账本B（卖银行换科创）
+                    if spread <= neg_thresh:
+                        if can_alert("spread_neg", 30):
+                            msg = (
+                                f"- **实时剪刀差**：**`{spread:+.2f}%`**（≤ {neg_thresh}%）\n"
+                                f"- **科创50**：`{kc['price']:.3f}` (`{kc['pct']:+.2f}%`) | **银行**：`{bk['price']:.3f}` (`{bk['pct']:+.2f}%`)\n"
+                                f"- **动作建议**：**走账本B**，可考虑卖银行低吸科创（注意银行仓位不低于30%红线）。"
+                            )
+                            push_wechat(f"【账本B 吸科创】剪刀差 {spread:+.2f}%", msg)
+
+                # 3. 14:30 尾盘轮动兜底检查
+                if hm == "14:30" and not sent_1430:
+                    sent_1430 = True
+                    tick_gap = round((kc["ask1"] - kc["bid1"]) * 1000)
+                    gap_note = "⚠️ 盘口价差 > 2跳，建议放弃兜底" if tick_gap > 2 else "正常（可交易）"
+                    msg = (
+                        f"- **实时剪刀差**：**`{spread:+.2f}%`**（当前权限：{state}）\n"
+                        f"- **科创50**：`{kc['price']:.3f}` (`{kc['pct']:+.2f}%`) | **银行**：`{bk['price']:.3f}` (`{bk['pct']:+.2f}%`)\n"
+                        f"- **买一/卖一价差**：{tick_gap} 跳（{gap_note}）\n"
+                        f"- **提醒**：若今日未动过账本B且剪刀差达标，可在 14:40 前完成兜底换仓。"
+                    )
+                    push_wechat(f"【14:30 尾盘检查】剪刀差 {spread:+.2f}%", msg)
+
+                # 4. 14:45 独立1000元正T强平提醒
+                if hm == "14:45" and not sent_1445:
+                    sent_1445 = True
+                    msg = (
+                        f"- **科创50现价**：`{kc['price']:.3f}` (`{kc['pct']:+.2f}%`)\n"
+                        f"- **纪律检查**：若今日动用了独立 1,000 元机动仓做**正T**且尚未止盈，请按铁律在收盘前卖旧筹码闭环，绝不留成超额底仓！"
+                    )
+                    push_wechat("【14:45 纪律闹钟】检查日内正T闭环", msg)
+
+            except Exception as e:
+                print(f"[{hm}] 拉取异常: {e}")
+
+        time.sleep(30)
+
+
+if __name__ == "__main__":
+    run()
