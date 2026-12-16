@@ -117,10 +117,50 @@ def get_30m_boll_and_vol():
     return mid, upper, lower, vol_ratio
 
 
+def with_retry(func, tries=5, wait=10):
+    """网络接口重试，避免云端偶发抖动导致整轮监控崩溃"""
+    for i in range(tries):
+        try:
+            return func()
+        except Exception as e:
+            print(f"{func.__name__} 第{i + 1}次失败: {e}")
+            if i == tries - 1:
+                raise
+            time.sleep(wait)
+
+
+def another_instance_running():
+    """云端单实例锁：若已有更早启动的监控任务在运行，本任务直接退出（防重复推送）"""
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    gh_token = os.environ.get("GITHUB_TOKEN")
+    if not (repo and run_id and gh_token):
+        return False
+    try:
+        url = f"https://api.github.com/repos/{repo}/actions/workflows/monitor.yml/runs?status=in_progress&per_page=50"
+        headers = {"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json"}
+        runs = requests.get(url, headers=headers, timeout=10).json().get("workflow_runs", [])
+        return any(r["id"] < int(run_id) for r in runs)
+    except Exception as e:
+        print(f"单实例检查失败（继续运行）: {e}")
+        return False
+
+
 def run():
     t = now_cn()
-    last_close, ma20, ma60, state, neg_thresh = get_ma_status()
-    quotes = get_realtime_quotes()
+    hm0 = t.strftime("%H:%M")
+
+    if not TEST_MODE:
+        # 只允许在 09:05~14:58 之间启动；GitHub 定时任务被严重延迟到盘前/盘后时直接退出
+        if not ("09:05" <= hm0 <= "14:58"):
+            print(f"[{hm0}] 不在可启动时段（09:05~14:58），退出。")
+            return
+        if another_instance_running():
+            print("已有监控实例在运行，本次退出。")
+            return
+
+    last_close, ma20, ma60, state, neg_thresh = with_retry(get_ma_status)
+    quotes = with_retry(get_realtime_quotes)
     kc, bk = quotes[KC_CODE], quotes[BANK_CODE]
 
     # 测试模式：发一条行情快照立即退出
@@ -154,13 +194,13 @@ def run():
         t = now_cn()
         hm = t.strftime("%H:%M")
 
-        # 结束时段自动退出（上午11:32退，下午15:02退）
-        if ("11:32" <= hm < "12:50") or (hm >= "15:02"):
-            print(f"[{hm}] 本时段监控结束。")
+        # 全天单进程：午休期间只空转等待，15:02 收盘后退出
+        if hm >= "15:02":
+            print(f"[{hm}] 今日监控结束。")
             break
 
-        # 1. 09:25 早盘权限播报
-        if "09:24" <= hm <= "09:29" and not sent_morning:
+        # 1. 09:25 早盘权限播报（若任务启动被延迟，上午盘内补发一次）
+        if "09:24" <= hm <= "11:30" and not sent_morning:
             sent_morning = True
             tip = (
                 "全功能开启（±2.5%）"
@@ -230,7 +270,7 @@ def run():
                             push_wechat(f"【账本B 吸科创】剪刀差 {spread:+.2f}%", msg)
 
                 # 3. 14:30 尾盘轮动兜底检查
-                if hm == "14:30" and not sent_1430:
+                if "14:30" <= hm < "14:40" and not sent_1430:
                     sent_1430 = True
                     tick_gap = round((kc["ask1"] - kc["bid1"]) * 1000)
                     gap_note = "⚠️ 盘口价差 > 2跳，建议放弃兜底" if tick_gap > 2 else "正常（可交易）"
@@ -243,7 +283,7 @@ def run():
                     push_wechat(f"【14:30 尾盘检查】剪刀差 {spread:+.2f}%", msg)
 
                 # 4. 14:45 独立1000元正T强平提醒
-                if hm == "14:45" and not sent_1445:
+                if "14:45" <= hm <= "14:58" and not sent_1445:
                     sent_1445 = True
                     msg = (
                         f"- **科创50现价**：`{kc['price']:.3f}` (`{kc['pct']:+.2f}%`)\n"
