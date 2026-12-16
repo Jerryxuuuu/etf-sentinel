@@ -14,6 +14,7 @@ TZ_CN = timezone(timedelta(hours=8))
 
 KC_CODE = "sh588000"    # 科创50ETF
 BANK_CODE = "sh512800"  # 银行ETF
+WIND_CODE = "sh588170"  # 科创半导体ETF（风向标）
 
 # 冷却锁记录（防止同一信号30分钟内刷屏）
 cooldown = {}
@@ -51,7 +52,7 @@ def can_alert(key, minutes=30):
 
 def get_realtime_quotes():
     """拉取腾讯实时行情（海外IP友好）"""
-    url = f"https://qt.gtimg.cn/q={KC_CODE},{BANK_CODE}"
+    url = f"https://qt.gtimg.cn/q={KC_CODE},{BANK_CODE},{WIND_CODE}"
     r = requests.get(url, timeout=8)
     lines = r.text.strip().split("\n")
     res = {}
@@ -162,6 +163,7 @@ def run():
     last_close, ma20, ma60, state, neg_thresh = with_retry(get_ma_status)
     quotes = with_retry(get_realtime_quotes)
     kc, bk = quotes[KC_CODE], quotes[BANK_CODE]
+    wd = quotes[WIND_CODE]
 
     # 测试模式：发一条行情快照立即退出
     if TEST_MODE:
@@ -173,6 +175,7 @@ def run():
             f"- **均线状态**：{state}（昨收 `{last_close:.3f}` | MA20 `{ma20:.3f}` | MA60 `{ma60:.3f}`）\n"
             f"- **科创50 (`588000`)**：`{kc['price']:.3f}` (`{kc['pct']:+.2f}%`)\n"
             f"- **银行ETF (`512800`)**：`{bk['price']:.3f}` (`{bk['pct']:+.2f}%`)\n"
+            f"- **风向标 (`588170`)**：`{wd['price']:.3f}` (`{wd['pct']:+.2f}%`)\n"
             f"- **实时剪刀差**：`{spread:+.2f}%`\n"
             f"- **30m BOLL**：中轨 `{mid:.3f}` | 上轨 `{upper:.3f}` | 量能比 `{vol_ratio:.1f}x`"
         )
@@ -214,12 +217,14 @@ def run():
             )
             push_wechat(f"【09:25 权限】{state}", msg)
 
-        # 2. 盘中核心扫描（09:31-11:30 & 13:00-14:58）
-        in_trade = ("09:31" <= hm <= "11:30") or ("13:00" <= hm <= "14:58")
+        # 2. 盘中核心扫描（09:34-11:30 & 13:00-14:58，规避开盘前3分钟盘口毛刺）
+        in_trade = ("09:34" <= hm <= "11:30") or ("13:00" <= hm <= "14:58")
         if in_trade:
             try:
                 quotes = get_realtime_quotes()
                 kc, bk = quotes[KC_CODE], quotes[BANK_CODE]
+                wd = quotes[WIND_CODE]
+                wd_line = f"- **风向标 (`588170`)**：`{wd['price']:.3f}` (`{wd['pct']:+.2f}%`)"
                 if not kc["time_str"].startswith(t.strftime("%Y%m%d")):
                     print("检测到休市，退出。")
                     break
@@ -241,6 +246,7 @@ def run():
                             msg = (
                                 f"- **实时剪刀差**：**`{spread:+.2f}%`**（≥ +2.5%）\n"
                                 f"- **科创50**：`{kc['price']:.3f}` (`{kc['pct']:+.2f}%`) | **银行**：`{bk['price']:.3f}` (`{bk['pct']:+.2f}%`)\n"
+                                f"{wd_line}\n"
                                 f"- **30m BOLL**：上轨 `{upper:.3f}` | 中轨 `{mid:.3f}`{vol_warn}\n"
                                 f"- **动作建议**：**走账本B**，卖科创换银行，当日不再接回科创。"
                             )
@@ -253,9 +259,11 @@ def run():
                             msg = (
                                 f"- **触发位置**：科创50 `{kc['price']:.3f}` 触及 30m 上轨 `{upper:.3f}`\n"
                                 f"- **实时剪刀差**：`{spread:+.2f}%`（未达换银行门槛）{vol_warn}\n"
-                                f"- **动作建议（走账本A 一笔卖两笔接）**：\n"
-                                f"  1. 稳心态接回半仓（-0.5%）：**`{p1:.3f}`**\n"
-                                f"  2. 博收益接回半仓（30m中轨）：**`{mid:.3f}`**"
+                                f"{wd_line}（先看它是否出现斜率拐点 + macdfs 红柱缩短再扣扳机）\n"
+                                f"- **动作建议（走账本A）**：\n"
+                                f"  - **卖出**：整份卖出 **1,000–1,400 股**（不打 300 股碎单）\n"
+                                f"  - **接回（一笔卖两笔接）**：① 稳心态接半仓（-0.5%）**`{p1:.3f}`**；② 博收益接半仓（30m中轨）**`{mid:.3f}`**\n"
+                                f"  - **尾盘纪律**：若收盘前未给低于卖价的位置，坦然认一次卖飞，**绝不在 14:55 亏钱硬接**。"
                             )
                             push_wechat(f"【账本A 倒T】科创触上轨 {kc['price']:.3f}", msg)
 
@@ -265,6 +273,7 @@ def run():
                             msg = (
                                 f"- **实时剪刀差**：**`{spread:+.2f}%`**（≤ {neg_thresh}%）\n"
                                 f"- **科创50**：`{kc['price']:.3f}` (`{kc['pct']:+.2f}%`) | **银行**：`{bk['price']:.3f}` (`{bk['pct']:+.2f}%`)\n"
+                                f"{wd_line}\n"
                                 f"- **动作建议**：**走账本B**，可考虑卖银行低吸科创（注意银行仓位不低于30%红线）。"
                             )
                             push_wechat(f"【账本B 吸科创】剪刀差 {spread:+.2f}%", msg)
@@ -277,6 +286,7 @@ def run():
                     msg = (
                         f"- **实时剪刀差**：**`{spread:+.2f}%`**（当前权限：{state}）\n"
                         f"- **科创50**：`{kc['price']:.3f}` (`{kc['pct']:+.2f}%`) | **银行**：`{bk['price']:.3f}` (`{bk['pct']:+.2f}%`)\n"
+                        f"{wd_line}\n"
                         f"- **买一/卖一价差**：{tick_gap} 跳（{gap_note}）\n"
                         f"- **提醒**：若今日未动过账本B且剪刀差达标，可在 14:40 前完成兜底换仓。"
                     )
