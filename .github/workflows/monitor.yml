@@ -1,13 +1,23 @@
 name: V0.4 ETF Monitor
+run-name: "V0.4 ETF Monitor (${{ inputs.mode || 'auto' }})"
 
 on:
   schedule:
-    # GitHub 定时任务是"尽力而为"，可能延迟数小时甚至丢失，所以多设几个触发点做冗余：
+    # GitHub 定时任务是"尽力而为"，可能延迟数小时甚至丢失，作为备用保留：
     # UTC 01:05~06:45 每20分钟一次 = 北京时间 09:05~14:45（周一至周五）
-    # 第一个成功启动的任务会单进程运行到 15:02；后续触发检测到已有实例会立刻退出。
     - cron: '5,25,45 1-6 * * 1-5'
-  # 允许手动一键点击测试
+  # 允许手机 GitHub App / 手机快捷指令 / 外部定时服务（如 cron-job.org）秒级触发
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'monitor: 手机启动实盘(有回执) | auto: 外部定时静默启动 | test: 立即查行情快照'
+        required: true
+        default: 'monitor'
+        type: choice
+        options:
+          - monitor
+          - auto
+          - test
 
 permissions:
   contents: read
@@ -27,5 +37,6 @@ jobs:
         env:
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_MODE: ${{ inputs.mode }}
           PYTHONUNBUFFERED: '1'
         run: python monitor.py
