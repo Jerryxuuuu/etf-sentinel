@@ -6,10 +6,17 @@ from datetime import datetime, timezone, timedelta
 
 # ================= 基础配置 =================
 TOKEN = os.environ.get("PUSHPLUS_TOKEN", "")
-TEST_MODE = (
-    os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-    or os.environ.get("TEST_MODE") == "1"
-)
+RUN_MODE = (os.environ.get("RUN_MODE") or "").strip().lower()
+if not RUN_MODE:
+    if os.environ.get("TEST_MODE") == "1":
+        RUN_MODE = "test"
+    elif os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        RUN_MODE = "monitor"
+    else:
+        RUN_MODE = "auto"
+
+TEST_MODE = RUN_MODE == "test"
+INTERACTIVE_MONITOR = RUN_MODE == "monitor"  # 手机手动启动实盘时，推送启动/状态回执
 TZ_CN = timezone(timedelta(hours=8))
 
 KC_CODE = "sh588000"    # 科创50ETF
@@ -131,7 +138,7 @@ def with_retry(func, tries=5, wait=10):
 
 
 def another_instance_running():
-    """云端单实例锁：若已有更早启动的监控任务在运行，本任务直接退出（防重复推送）"""
+    """云端单实例锁：若已有更早启动的实盘监控任务在运行，本任务直接退出（防重复推送；忽略 test 快照任务）"""
     repo = os.environ.get("GITHUB_REPOSITORY")
     run_id = os.environ.get("GITHUB_RUN_ID")
     gh_token = os.environ.get("GITHUB_TOKEN")
@@ -141,7 +148,11 @@ def another_instance_running():
         url = f"https://api.github.com/repos/{repo}/actions/workflows/monitor.yml/runs?status=in_progress&per_page=50"
         headers = {"Authorization": f"Bearer {gh_token}", "Accept": "application/vnd.github+json"}
         runs = requests.get(url, headers=headers, timeout=10).json().get("workflow_runs", [])
-        return any(r["id"] < int(run_id) for r in runs)
+        return any(
+            r["id"] < int(run_id)
+            and "(test)" not in (r.get("display_title") or r.get("name") or "")
+            for r in runs
+        )
     except Exception as e:
         print(f"单实例检查失败（继续运行）: {e}")
         return False
@@ -155,9 +166,19 @@ def run():
         # 只允许在 09:05~14:58 之间启动；GitHub 定时任务被严重延迟到盘前/盘后时直接退出
         if not ("09:05" <= hm0 <= "14:58"):
             print(f"[{hm0}] 不在可启动时段（09:05~14:58），退出。")
+            if INTERACTIVE_MONITOR:
+                push_wechat(
+                    f"【哨兵未启动】当前 {hm0} 非盘中时段",
+                    f"当前北京时间 `{hm0}` 不在可启动时段（`09:05~14:58`）。\n\n如需非盘中查看行情快照，请改选 `test` 模式。",
+                )
             return
         if another_instance_running():
             print("已有监控实例在运行，本次退出。")
+            if INTERACTIVE_MONITOR:
+                push_wechat(
+                    f"【哨兵运行中】无需重复启动 {hm0}",
+                    "检测到云端已有实盘监控实例正在运行，本次触发已自动退出，不会重复推送。",
+                )
             return
 
     last_close, ma20, ma60, state, neg_thresh = with_retry(get_ma_status)
@@ -167,7 +188,7 @@ def run():
 
     # 测试模式：发一条行情快照立即退出
     if TEST_MODE:
-        mid, upper, lower, vol_ratio = get_30m_boll_and_vol()
+        mid, upper, lower, vol_ratio = with_retry(get_30m_boll_and_vol)
         spread = kc["pct"] - bk["pct"]
         env_tag = "GitHub云端" if os.environ.get("GITHUB_ACTIONS") == "true" else "本地终端"
         msg = (
@@ -182,16 +203,32 @@ def run():
         push_wechat(f"【V0.4 {env_tag}核验】连通成功 {t.strftime('%H:%M:%S')}", msg)
         return
 
-    # 节假日静默跳过（9:35后若行情日期不是今天，说明休市）
+    # 节假日跳过（9:35后若行情日期不是今天，说明休市）
     if t.strftime("%H:%M") >= "09:35" and not kc["time_str"].startswith(t.strftime("%Y%m%d")):
         print("今日A股休市，退出。")
+        if INTERACTIVE_MONITOR:
+            push_wechat(
+                f"【今日休市】哨兵已退出 {hm0}",
+                "检测到今日 A 股休市（行情日期非今日），哨兵已自动退出。",
+            )
         return
 
     sent_morning = False
     sent_1430 = False
     sent_1445 = False
 
-    print(f"哨兵启动：{t.strftime('%Y-%m-%d %H:%M:%S')} | 状态：{state}")
+    print(f"哨兵启动（mode={RUN_MODE}）：{t.strftime('%Y-%m-%d %H:%M:%S')} | 状态：{state}")
+
+    # 手机手动启动且当前不在 09:24~11:30（该时段紧接着就会发早盘权限），立刻给一条启动回执
+    if INTERACTIVE_MONITOR and not ("09:24" <= hm0 <= "11:30"):
+        spread = kc["pct"] - bk["pct"]
+        msg = (
+            f"- **启动时间**：`{t.strftime('%H:%M:%S')}`（将持续监控至 `15:02`）\n"
+            f"- **今日状态**：**{state}**（昨收 `{last_close:.3f}` | MA20 `{ma20:.3f}` | MA60 `{ma60:.3f}`）\n"
+            f"- **科创50 (`588000`)**：`{kc['price']:.3f}` (`{kc['pct']:+.2f}%`) | **银行 (`512800`)**：`{bk['price']:.3f}` (`{bk['pct']:+.2f}%`)\n"
+            f"- **风向标 (`588170`)**：`{wd['price']:.3f}` (`{wd['pct']:+.2f}%`) | **实时剪刀差**：`{spread:+.2f}%`"
+        )
+        push_wechat(f"【哨兵已启动】{state} {hm0}", msg)
 
     while True:
         t = now_cn()
