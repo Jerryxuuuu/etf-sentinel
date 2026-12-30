@@ -23,6 +23,11 @@ KC_CODE = "sh588000"    # 科创50ETF
 BANK_CODE = "sh512800"  # 银行ETF
 WIND_CODE = "sh588170"  # 科创半导体ETF（风向标）
 
+HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Referer": "https://gu.qq.com/",
+}
+
 # 冷却锁记录（防止同一信号30分钟内刷屏）
 cooldown = {}
 
@@ -60,7 +65,8 @@ def can_alert(key, minutes=30):
 def get_realtime_quotes():
     """拉取腾讯实时行情（海外IP友好）"""
     url = f"https://qt.gtimg.cn/q={KC_CODE},{BANK_CODE},{WIND_CODE}"
-    r = requests.get(url, timeout=8)
+    r = requests.get(url, headers=HTTP_HEADERS, timeout=8)
+    r.raise_for_status()
     lines = r.text.strip().split("\n")
     res = {}
     for line in lines:
@@ -82,14 +88,39 @@ def get_realtime_quotes():
     return res
 
 
+def _fetch_daily_closes(today_str):
+    """多源拉取 588000 日线收盘价（避开已触发腾讯 WAF 501 的 web.ifzq.gtimg.cn）"""
+    sources = [
+        ("ifzq", f"https://ifzq.gtimg.cn/appstock/app/fqkline/get?param={KC_CODE},day,,,65,qfq"),
+        ("qq_proxy", f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param={KC_CODE},day,,,65,qfq"),
+        ("sina", f"https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={KC_CODE}&scale=240&ma=no&datalen=65"),
+    ]
+    last_err = None
+    for name, url in sources:
+        try:
+            r = requests.get(url, headers=HTTP_HEADERS, timeout=10)
+            r.raise_for_status()
+            data = r.json()
+            if name == "sina":
+                hist = [float(x["close"]) for x in data if x["day"] < today_str]
+            else:
+                kdata = data["data"][KC_CODE].get("qfqday") or data["data"][KC_CODE].get("day")
+                hist = [float(x[2]) for x in kdata if x[0] < today_str]
+            if len(hist) >= 20:
+                print(f"日线数据来源: {name}（{len(hist)} 条）")
+                return hist
+            last_err = ValueError(f"{name} 返回数据不足: {len(hist)}")
+        except Exception as e:
+            last_err = e
+            print(f"日线接口 {name} 失败: {e}")
+    raise last_err
+
+
 def get_ma_status():
     """获取 588000 日线 MA20 / MA60 判断今日权限"""
-    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={KC_CODE},day,,,65,qfq"
-    r = requests.get(url, timeout=10).json()
-    kdata = r["data"][KC_CODE].get("qfqday") or r["data"][KC_CODE].get("day")
     today_str = now_cn().strftime("%Y-%m-%d")
     # 剔除当天未收盘的K线，取截至昨日的真实收盘价
-    hist = [float(x[2]) for x in kdata if x[0] < today_str]
+    hist = _fetch_daily_closes(today_str)
     last_close = hist[-1]
     ma20 = sum(hist[-20:]) / 20
     ma60 = sum(hist[-60:]) / 60 if len(hist) >= 60 else ma20
@@ -106,13 +137,38 @@ def get_ma_status():
     return last_close, ma20, ma60, state, neg_thresh
 
 
+def _fetch_m30_bars():
+    """多源拉取 588000 30分钟K线（返回 [(close, vol), ...]）"""
+    sources = [
+        ("ifzq", f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={KC_CODE},m30,,30"),
+        ("qq_proxy", f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline?param={KC_CODE},m30,,30"),
+        ("sina", f"https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={KC_CODE}&scale=30&ma=no&datalen=30"),
+    ]
+    last_err = None
+    for name, url in sources:
+        try:
+            r = requests.get(url, headers=HTTP_HEADERS, timeout=8)
+            r.raise_for_status()
+            data = r.json()
+            if name == "sina":
+                bars = [(float(b["close"]), float(b["volume"])) for b in data]
+            else:
+                raw = data["data"][KC_CODE]["m30"]
+                bars = [(float(b[2]), float(b[5])) for b in raw]
+            if len(bars) >= 20:
+                return bars
+            last_err = ValueError(f"{name} 30m数据不足: {len(bars)}")
+        except Exception as e:
+            last_err = e
+            print(f"30m接口 {name} 失败: {e}")
+    raise last_err
+
+
 def get_30m_boll_and_vol():
     """获取 588000 30分钟 BOLL(20, 2) 与量能比"""
-    url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={KC_CODE},m30,,30"
-    r = requests.get(url, timeout=8).json()
-    bars = r["data"][KC_CODE]["m30"]
-    closes = [float(b[2]) for b in bars[-20:]]
-    vols = [float(b[5]) for b in bars[-6:]]
+    bars = _fetch_m30_bars()
+    closes = [b[0] for b in bars[-20:]]
+    vols = [b[1] for b in bars[-6:]]
 
     mid = sum(closes) / len(closes)
     std = math.sqrt(sum((x - mid) ** 2 for x in closes) / len(closes))
@@ -267,15 +323,14 @@ def run():
                     break
 
                 spread = kc["pct"] - bk["pct"]
-                mid, upper, lower, vol_ratio = get_30m_boll_and_vol()
-                vol_warn = (
-                    f"\n- ⚠️ **放量急开口预警**：当前30m量能为均量 `{vol_ratio:.1f}x`，建议减半卖出或等10:00收线！"
-                    if vol_ratio >= 1.8
-                    else ""
-                )
-
-                # 熔断态不推送盘中交易信号
+                # 熔断态不推送盘中交易信号，也不必频繁拉取 30m K线
                 if "熔断" not in state:
+                    mid, upper, lower, vol_ratio = get_30m_boll_and_vol()
+                    vol_warn = (
+                        f"\n- ⚠️ **放量急开口预警**：当前30m量能为均量 `{vol_ratio:.1f}x`，建议减半卖出或等10:00收线！"
+                        if vol_ratio >= 1.8
+                        else ""
+                    )
                     # 信号 A：剪刀差 >= +2.5% -> 账本B（卖科创换银行）
                     if spread >= 2.5:
                         key = "spread_pos_ext" if spread >= 3.2 else "spread_pos"
